@@ -1,0 +1,459 @@
+---
+title: "Assignment & Licensing Analysis"
+output: html_document
+date: '2025'
+---
+
+```{r}
+
+# load data
+
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(stringdist)
+library(ggplot2)
+
+assignment <- read.csv('./datasets/tm_assignment.csv')
+assignor <- read.csv('./datasets/tm_assignor.csv')
+assignee <- read.csv('./datasets/tm_assignee.csv')
+convey <- read.csv('./datasets/tm_convey.csv')
+
+```
+
+```{r}
+
+# filter to get observations between two corporate entities only
+
+corp_pattern <- paste0(
+  '\\b(CORPORATION|',
+  'CO|',
+  'COMPANY|',
+  'INCORPORATED|',
+  'PARTNERSHIP|',
+  'BANK|',
+  'LIMITED|',
+  'CORP|',
+  'INC|',
+  'L(\\.?|\\s?|\\.\\s?)L(\\.?|\\s?|\\.\\s?)C|',
+  'L(\\.?|\\s?|\\.\\s?)P|',
+  'L(\\.?|\\s?|\\.\\s?)T(\\.?|\\s?|\\.\\s?)D|',
+  'P(\\.?|\\s?|\\.\\s?)L(\\.?|\\s?|\\.\\s?)C|',
+  '[A-Z]{0,6}?GESELLSCHAFT|',
+  'VENNOOTSCHAP|',
+  'SOCI(E|É)T(E|É)|',
+  'SOCIET(A|À)|',
+  'SOCIEDAD[A-Z]{0,1}?|',
+  'G(\\.?|\\s?|\\.\\s?)M(\\.?|\\s?|\\.\\s?)B(\\.?|\\s?|\\.\\s?)H|',
+  'A(\\.?|\\s?|\\.\\s?)G|',
+  'S(\\.?|\\s?|\\.\\s?)A|',
+  'S(\\.?|\\s?|\\.\\s?)P(\\.?|\\s?|\\.\\s?)A|',
+  'B(\\.?|\\s?|\\.\\s?)V|',
+  'N(\\.?|\\s?|\\.\\s?)V|',
+  'S(\\.?|\\s?|\\.\\s?)(À|A)(\\.?|\\s?|\\.\\s?)R(\\.?|\\s?|\\.\\s?)L)\\b'
+)
+
+assignor <- assignor |>
+  select(rf_id, or_name, or_legal_entity_text) |>
+  filter(grepl(corp_pattern, or_legal_entity_text, ignore.case = TRUE)) |>
+  group_by(rf_id) |>
+  mutate(ornrow = n()) |>
+  ungroup() |>
+  filter(!(ornrow > 1))
+  
+assignor_assignee <- assignee |>
+  select(rf_id, ee_name, ee_legal_entity_text) |>
+  filter(grepl(corp_pattern, ee_legal_entity_text, ignore.case = TRUE)) |>
+  group_by(rf_id) |>
+  mutate(eenrow = n()) |>
+  ungroup() |>
+  filter(!(eenrow > 1)) |>
+  inner_join(assignor, by = 'rf_id')
+
+```
+
+```{r}
+
+# create assignment df; filter to only include assignments from 1998 through 2023
+
+df_assign <- assignment |>
+  select(rf_id, record_dt) |>
+  inner_join(filter(convey, conv_group == 'assignment'), by = 'rf_id') |>
+  filter(record_dt > 19980000, record_dt < 20240000) |>
+  inner_join(assignor_assignee, by = 'rf_id')
+
+```
+
+```{r}
+
+# load stopwords
+
+stopwords <- read.csv('./datasets/stopwords.csv') |>
+  as.list() |>
+  unlist()
+
+stopwords <- paste0('\\b(', paste(stopwords, collapse = '|'), ')\\b')
+
+# define cleaning/normalization
+
+clean_strings <- function(text) {
+  lowercase <- tolower(text) |>
+    str_squish()
+  clean <- str_remove_all(lowercase, '[[:punct:]]') |>
+    str_remove_all(stopwords) |>
+    str_squish()
+  ifelse(clean == '', lowercase, clean)
+  }
+
+# clean/normalize assignor/assignee names; fuzzy matching
+
+df_assign <- df_assign |>
+  mutate(across(c('or_name', 'ee_name'), ~ clean_strings(.))) |>
+  mutate(ldist_names = stringdist(substr(or_name, 1, 10), substr(ee_name, 1, 10), method = 'lv'))
+
+```
+
+```{r}
+
+# export assignment samples to Python
+
+slice_sample(filter(df_assign, ldist_names < 4), n = 500) |>
+  write.csv('./samples/assign_in/sample_assign_affs.csv', row.names = FALSE, fileEncoding = 'UTF-8')
+
+slice_sample(filter(df_assign, ldist_names > 3), n = 500) |>
+  write.csv('./samples/assign_in/sample_assign_arms.csv', row.names = FALSE, fileEncoding = 'UTF-8')
+
+```
+
+```{r}
+
+# grab Python-processed assignment samples
+
+sample_assign_affs <- read.csv('./samples/assign_out/sample_assign_affs.csv') |>
+  mutate(across(c(url, full_text), ~ na_if(., ''))) |>
+  filter(!is.na(full_text))
+
+sample_assign_arms <- read.csv('./samples/assign_out/sample_assign_arms.csv') |>
+  mutate(across(c(url, full_text), ~ na_if(., ''))) |>
+  filter(!is.na(full_text))
+
+```
+
+```{r}
+
+# calculate assignment sample stats; run tests
+
+cat('Affiliate Sample \n\nMentions of Goodwill per Contract:\n\n')
+
+cat('Mean: ', mean(sample_assign_affs$n_gw), '\nMedian: ', median(sample_assign_affs$n_gw), '\nSD: ', sd(sample_assign_affs$n_gw))
+
+cat('\n\nAnti-Assignment in Gross Clause:\n\nProportion of Contracts with Clause: ', mean(sample_assign_affs$anti.aig))
+
+cat('\n\nNumber of Words per Contract: \n\nMean: ', mean(sample_assign_affs$n_words), '\nMedian: ', median(sample_assign_affs$n_words), '\nSD: ', sd(sample_assign_affs$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract: \n\nMean: ', mean(sample_assign_affs$fk_score), '\nMedian: ', median(sample_assign_affs$fk_score), '\nSD: ', sd(sample_assign_affs$fk_score), '\n\n\n')
+
+cat("Arm's-Length Sample\n\nMentions of Goodwill per Contract:\n\n")
+
+cat('Mean: ', mean(sample_assign_arms$n_gw), '\nMedian: ', median(sample_assign_arms$n_gw), '\nSD: ', sd(sample_assign_arms$n_gw))
+
+cat('\n\nAnti-Assignment in Gross Clause:\n\nProportion of Contracts with Clause: ', mean(sample_assign_arms$anti.aig))
+
+cat('\n\nNumber of Words per Contract:\n\nMean: ', mean(sample_assign_arms$n_words), '\nMedian: ', median(sample_assign_arms$n_words), '\nSD: ', sd(sample_assign_arms$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract:\n\nMean: ', mean(sample_assign_arms$fk_score), '\nMedian: ', median(sample_assign_arms$fk_score), '\nSD: ', sd(sample_assign_arms$fk_score), '\n\n')
+
+# chi-squared table for anti-aig
+
+assign_table <- matrix(c(sum(sample_assign_arms$anti.aig), length(sample_assign_arms$anti.aig)-sum(sample_assign_arms$anti.aig), sum(sample_assign_affs$anti.aig), length(sample_assign_affs$anti.aig)-sum(sample_assign_affs$anti.aig)), byrow = T, nrow = 2)
+
+rownames(assign_table) <- c('arms', 'affs')
+colnames(assign_table) <- c('anti.aig', 'no anti.aig')
+
+chisq.test(assign_table, correct = FALSE)
+
+cat('\n\nZ-Test for Proportions of Contracts with Anti-Assignment in Gross Clauses:\n')
+
+p1 <- sum(sample_assign_affs$anti.aig)/length(sample_assign_affs$anti.aig)
+p2 <- sum(sample_assign_arms$anti.aig)/length(sample_assign_arms$anti.aig)
+p_pooled <- (sum(sample_assign_affs$anti.aig) + sum(sample_assign_arms$anti.aig))/(length(sample_assign_affs$anti.aig) + length(sample_assign_arms$anti.aig))
+se <- sqrt(p_pooled * (1 - p_pooled) * (1/length(sample_assign_affs$anti.aig) + 1/length(sample_assign_arms$anti.aig)))
+z <- (p1 - p2) / se
+
+cat('z = ', z, '\np = ', pnorm(z), '\n\nT-Tests for Other Variables:\nNumber of Words per Contract:\n')
+
+t.test(sample_assign_arms$n_words, sample_assign_affs$n_words, alternative = 'two.sided')
+
+cat('\nNumber of Mentions of Goodwill per Contract:\n')
+
+t.test(sample_assign_arms$n_gw, sample_assign_affs$n_gw, alternative = 'two.sided')
+
+cat('\nFlesch-Kincaid Score per Contract:\n')
+
+t.test(sample_assign_arms$fk_score, sample_assign_affs$fk_score, alternative = 'two.sided')
+
+```
+
+```{r}
+
+# create license df; filter to only include licenses from 1998 through 2023
+
+df_license_uspto <- assignment |>
+  select(rf_id, record_dt, convey_text) |>
+  inner_join(filter(convey, conv_group == 'other'), by = 'rf_id') |>
+  filter(grepl('\\bLICENS', convey_text, ignore.case = TRUE)) |>
+  filter(!grepl('\\b(AMEND|SUPPLEMENT|ADDEND|(?<!NON)(?<!NON-)(?<!NON )TRANSFER|ASSIGN(?!OR)|SECURIT|COLLATERAL|MORTGAG|RELEAS|TERMINAT|C[AE]NCEL|CORRECT|REVO[CK]|ORDER|STIPULAT|CHANGE.{0,20}?NAME|LICENSE[- ]BACK|MARRIAGE)', convey_text, perl = TRUE, ignore.case = TRUE)) |>
+  filter(record_dt > 19980000, record_dt < 20240000) |>
+  inner_join(assignor_assignee, by = 'rf_id')
+
+```
+
+```{r}
+
+# clean/normalize licensor/licensee names; fuzzy matching
+
+df_license_uspto <- df_license_uspto |>
+  mutate(across(c('or_name', 'ee_name'), ~ clean_strings(.))) |>
+  mutate(ldist_names = stringdist(substr(or_name, 1, 10), substr(ee_name, 1, 10), method = 'lv'))
+
+```
+
+```{r}
+
+# export USPTO license samples to Python
+
+write.csv(df_license_uspto, './samples/uspto_license_in/license_all.csv', row.names = FALSE, fileEncoding = 'UTF-8')
+
+```
+
+```{r}
+
+# grab Python-processed USPTO license samples
+
+df_license_uspto <- read.csv('./samples/uspto_license_out/license_all.csv') |>
+  mutate(across(c(url, full_text), ~ na_if(., ''))) |>
+  filter(!is.na(full_text)) #|>
+  #mutate(qc_yn = if_else(n_qc > 0, 1, 0))
+
+```
+
+```{r}
+
+# split USPTO license df into affiliate and arm's-length dfs
+
+df_license_uspto_affs <- df_license_uspto |>
+  filter(ldist_names < 4)
+
+df_license_uspto_arms <- df_license_uspto |>
+  filter(ldist_names > 3)
+
+# calculate population stats; run tests
+
+cat('Affiliate Contracts\n\nInstances of Quality Control Provisions per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_uspto_affs$n_qc), '\nMedian: ', median(df_license_uspto_affs$n_qc), '\nSD: ', sd(df_license_uspto_affs$n_qc))
+
+cat('\n\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_uspto_affs$n_qc_narrow), '\nMedian: ', median(df_license_uspto_affs$n_qc_narrow), '\nSD: ', sd(df_license_uspto_affs$n_qc_narrow))
+
+cat('\n\nProportion of Contracts with Quality Control Provisions: ', mean(df_license_uspto_affs$qc_yn))
+
+cat('\n\nNumber of Words per Contract:\n\nMean: ', mean(df_license_uspto_affs$n_words), '\nMedian: ', median(df_license_uspto_affs$n_words), '\nSD: ', sd(df_license_uspto_affs$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract:\n\nMean: ', mean(df_license_uspto_affs$fk_score), '\nMedian: ', median(df_license_uspto_affs$fk_score), '\nSD: ', sd(df_license_uspto_affs$fk_score), '\n\n\n')
+
+cat("Arm's-Length Contracts\n\nInstances of Quality Control Provisions per Contract:\n\n")
+
+cat('Mean: ', mean(df_license_uspto_arms$n_qc), '\nMedian: ', median(df_license_uspto_arms$n_qc), '\nSD: ', sd(df_license_uspto_arms$n_qc))
+
+cat('\n\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_uspto_arms$n_qc_narrow), '\nMedian: ', median(df_license_uspto_arms$n_qc_narrow), '\nSD: ', sd(df_license_uspto_arms$n_qc_narrow))
+
+cat('\n\nProportion of Contracts with Quality Control Provisions: ', mean(df_license_uspto_arms$qc_yn))
+
+cat('\n\nNumber of Words per Contract:\n\nMean: ', mean(df_license_uspto_arms$n_words), '\nMedian: ', median(df_license_uspto_arms$n_words), '\nSD: ', sd(df_license_uspto_arms$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract:\n\nMean: ', mean(df_license_uspto_arms$fk_score), '\nMedian: ', median(df_license_uspto_arms$fk_score), '\nSD: ', sd(df_license_uspto_arms$fk_score), '\n\n')
+
+# chi-squared table for qc_yn
+
+license_uspto_table <- matrix(c(sum(df_license_uspto_arms$qc_yn), length(df_license_uspto_arms$qc_yn)-sum(df_license_uspto_arms$qc_yn), sum(df_license_uspto_affs$qc_yn), length(df_license_uspto_affs$qc_yn)-sum(df_license_uspto_affs$qc_yn)), byrow = T, nrow = 2)
+
+rownames(license_uspto_table) <- c('arms', 'affs')
+colnames(license_uspto_table) <- c('quality control', 'no quality control')
+
+chisq.test(license_uspto_table, correct = FALSE)
+
+cat('\n\nZ-Test for Proportions of Contracts with Quality Control Clauses:\n')
+
+p1 <- sum(df_license_uspto_affs$qc_yn)/length(df_license_uspto_affs$qc_yn)
+p2 <- sum(df_license_uspto_arms$qc_yn)/length(df_license_uspto_arms$qc_yn)
+p_pooled <- (sum(df_license_uspto_affs$qc_yn) + sum(df_license_uspto_arms$qc_yn))/(length(df_license_uspto_affs$qc_yn) + length(df_license_uspto_arms$qc_yn))
+se <- sqrt(p_pooled * (1 - p_pooled) * (1/length(df_license_uspto_affs$qc_yn) + 1/length(df_license_uspto_arms$qc_yn)))
+z <- (p1 - p2) / se
+
+cat('z = ', z, '\np = ', pnorm(z), '\n\nT-Tests for Other Variables:\nNumber of Words per Contract:\n')
+
+t.test(df_license_uspto_arms$n_words, df_license_uspto_affs$n_words, alternative = 'two.sided')
+
+cat('\nInstances of Quality Control Provisions per Contract:\n')
+
+t.test(df_license_uspto_arms$n_qc, df_license_uspto_affs$n_qc, alternative = 'two.sided')
+
+cat('\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n')
+
+t.test(df_license_uspto_arms$n_qc_narrow, df_license_uspto_affs$n_qc_narrow, alternative = 'two.sided')
+
+cat('\nFlesch-Kincaid Score per Contract:\n')
+
+t.test(df_license_uspto_arms$fk_score, df_license_uspto_affs$fk_score, alternative = 'two.sided')
+
+
+```
+
+```{r}
+
+# create edgar licenses df; filter to get only licenses between two parties; isolate party names
+
+# also clean/normalize licensor/licensee names; fuzzy matching
+
+only_names_pattern <- paste0('.*(', corp_pattern, '|\\b(TRUST|INTERNATIONAL)\\b)')
+only_2_parties_pattern <- paste0(',\\s+and\\s+|\\b(CORPORATION|', substr(corp_pattern, 27, 490), '\\.?,')
+only_comp1_pattern <- paste0('.*?(', corp_pattern, '|\\b(TRUST|INTERNATIONAL)\\b)')
+only_comp2_pattern <- paste0('.*?(', corp_pattern, '|\\b(TRUST|INTERNATIONAL)\\b).*?AND\\s+')
+
+df_license_edgar <- read.csv('./datasets/edgar_licensing.csv') |>
+  filter(!(grepl('^\\d+|\\|', industry))) |>
+  mutate(clean_title = str_extract(Title, regex(only_names_pattern, ignore_case = TRUE))) |>
+  filter(!grepl(only_2_parties_pattern, clean_title, ignore.case = TRUE)) |>
+  filter(grepl('\\s+and\\s+', clean_title)) |>
+  mutate(comp1 = str_extract(clean_title, regex(only_comp1_pattern, ignore_case = TRUE))) |>
+  mutate(comp2 = str_remove(clean_title, regex(only_comp2_pattern, ignore_case = TRUE))) |>
+  filter(!(comp1 == comp2)) |>
+  mutate(across(c('comp1', 'comp2'), ~ clean_strings(.))) |>
+  mutate(ldist_names = stringdist(substr(comp1, 1, 10), substr(comp2, 1, 10), method = 'lv'))
+  
+```
+
+```{r}
+
+# export edgar license data to Python
+
+write.csv(df_license_edgar, './samples/edgar_license_in/edgar_licensing.csv', row.names = FALSE, fileEncoding = 'UTF-8')
+
+```
+
+```{r}
+
+# grab Python-processed edgar license data
+
+df_license_edgar <- read.csv('./samples/edgar_license_out/edgar_licensing.csv') |>
+  mutate(across(c(url, full_text), ~ na_if(., ''))) |>
+  filter(!is.na(full_text))
+
+```
+
+```{r}
+
+# split edgar license df into affiliate and arm's-length dfs
+
+df_license_edgar_affs <- df_license_edgar |>
+  filter(ldist_names < 4)
+
+df_license_edgar_arms <- df_license_edgar |>
+  filter(ldist_names > 3)
+
+# calculate population stats; run tests
+
+cat('Affiliate Contracts\n\nInstances of Quality Control Provisions per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_edgar_affs$n_qc), '\nMedian: ', median(df_license_edgar_affs$n_qc), '\nSD: ', sd(df_license_edgar_affs$n_qc))
+
+cat('\n\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_edgar_affs$n_qc_narrow), '\nMedian: ', median(df_license_edgar_affs$n_qc_narrow), '\nSD: ', sd(df_license_edgar_affs$n_qc_narrow))
+
+cat('\n\nProportion of Contracts with Quality Control Provisions: ', mean(df_license_edgar_affs$qc_yn))
+
+cat('\n\nNumber of Words per Contract:\n\nMean: ', mean(df_license_edgar_affs$n_words), '\nMedian: ', median(df_license_edgar_affs$n_words), '\nSD: ', sd(df_license_edgar_affs$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract:\n\nMean: ', mean(df_license_edgar_affs$fk_score), '\nMedian: ', median(df_license_edgar_affs$fk_score), '\nSD: ', sd(df_license_edgar_affs$fk_score), '\n\n\n')
+
+cat("Arm's-Length Contracts\n\nInstances of Quality Control Provisions per Contract:\n\n")
+
+cat('Mean: ', mean(df_license_edgar_arms$n_qc), '\nMedian: ', median(df_license_edgar_arms$n_qc), '\nSD: ', sd(df_license_edgar_arms$n_qc))
+
+cat('\n\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n\n')
+
+cat('Mean: ', mean(df_license_edgar_arms$n_qc_narrow), '\nMedian: ', median(df_license_edgar_arms$n_qc_narrow), '\nSD: ', sd(df_license_edgar_arms$n_qc_narrow))
+
+cat('\n\nProportion of Contracts with Quality Control Provisions: ', mean(df_license_edgar_arms$qc_yn))
+
+cat('\n\nNumber of Words per Contract:\n\nMean: ', mean(df_license_edgar_arms$n_words), '\nMedian: ', median(df_license_edgar_arms$n_words), '\nSD: ', sd(df_license_edgar_arms$n_words))
+
+cat('\n\nFlesch-Kincaid Score per Contract:\n\nMean: ', mean(df_license_edgar_arms$fk_score), '\nMedian: ', median(df_license_edgar_arms$fk_score), '\nSD: ', sd(df_license_edgar_arms$fk_score), '\n\n')
+
+# chi-squared table for qc_yn
+
+license_edgar_table <- matrix(c(sum(df_license_edgar_arms$qc_yn), length(df_license_edgar_arms$qc_yn)-sum(df_license_edgar_arms$qc_yn), sum(df_license_edgar_affs$qc_yn), length(df_license_edgar_affs$qc_yn)-sum(df_license_edgar_affs$qc_yn)), byrow = T, nrow = 2)
+
+rownames(license_edgar_table) <- c('arms', 'affs')
+colnames(license_edgar_table) <- c('quality control', 'no quality control')
+
+chisq.test(license_edgar_table, correct = FALSE)
+
+cat('\n\nZ-Test for Proportions of Contracts with Quality Control Clauses:\n')
+
+p1 <- sum(df_license_edgar_affs$qc_yn)/length(df_license_edgar_affs$qc_yn)
+p2 <- sum(df_license_edgar_arms$qc_yn)/length(df_license_edgar_arms$qc_yn)
+p_pooled <- (sum(df_license_edgar_affs$qc_yn) + sum(df_license_edgar_arms$qc_yn))/(length(df_license_edgar_affs$qc_yn) + length(df_license_edgar_arms$qc_yn))
+se <- sqrt(p_pooled * (1 - p_pooled) * (1/length(df_license_edgar_affs$qc_yn) + 1/length(df_license_edgar_arms$qc_yn)))
+z <- (p1 - p2) / se
+
+cat('z = ', z, '\np = ', pnorm(z), '\n\nT-Tests for Other Variables:\nNumber of Words per Contract:\n')
+
+t.test(df_license_edgar_arms$n_words, df_license_edgar_affs$n_words, alternative = 'two.sided')
+
+cat('\nInstances of Quality Control Provisions per Contract:\n')
+
+t.test(df_license_edgar_arms$n_qc, df_license_edgar_affs$n_qc, alternative = 'two.sided')
+
+cat('\nInstances of Quality Control Provisions (Narrowly Construed) per Contract:\n')
+
+t.test(df_license_edgar_arms$n_qc_narrow, df_license_edgar_affs$n_qc_narrow, alternative = 'two.sided')
+
+cat('\nFlesch-Kincaid Score per Contract:\n')
+
+t.test(df_license_edgar_arms$fk_score, df_license_edgar_affs$fk_score, alternative = 'two.sided')
+
+
+```
+
+```{r}
+
+# visualize proportion of quality control provisions in affiliate vs. arm's-length licenses in EDGAR data
+
+combined_edgar_data <- bind_rows(
+  df_license_edgar_affs |> mutate(dataset = 'Affiliate'),
+  df_license_edgar_arms |> mutate(dataset = "Arm's-length")
+) |>
+  filter(grepl('Banking|Consumer goods|Real estate|Travel and leisure', industry))
+
+combined_edgar_data$dataset <- factor(combined_edgar_data$dataset, levels = rev(levels(factor(combined_edgar_data$dataset))))
+
+theme_set(theme_minimal(base_family = 'Times New Roman'))
+
+combined_edgar_data |>
+  group_by(dataset, industry) |>
+  summarise(pct_qc = sum(qc_yn)/n()) |>
+  ggplot(aes(x = industry, y = pct_qc, fill = dataset)) +
+  coord_flip() +
+  geom_col(position = 'dodge') +
+  labs(title = '',
+       x = 'Industry', y = 'Percentage of licenses with quality control provisions', fill = '') +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  theme(axis.title.x = element_text(size = 12, face = 'bold', margin = margin(t = 20)), axis.title.y = element_text(size = 12, face = 'bold'), axis.text.x = element_text(size = 10, angle = 45, hjust = 1), axis.text.y = element_text(size = 11, hjust = 1), legend.text = element_text(size = 10))
+
+```
